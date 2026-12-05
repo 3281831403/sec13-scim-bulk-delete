@@ -19,7 +19,7 @@ STAGES = ("parse", "dependencies", "order", "apply", "response")
 MAX_OPERATIONS = 10
 MAX_DEPENDENCIES = 3
 PATH_PATTERN = re.compile(r"/(Users|Groups)/[0-9]{1,6}")
-BULK_PATTERN = re.compile(r"[a-z][a-z0-9]{1,7}")
+BULK_PATTERN = re.compile(r"[a-z0-9]{2,8}")
 OP_FIELDS = ("op", "path", "bulkId", "dependsOn")
 
 
@@ -75,7 +75,9 @@ def parse_bulk(text):
         })
     if not 1 <= len(operations) <= MAX_OPERATIONS:
         raise ValueError(ERROR)
-    # note: repeated identifiers are kept as written
+    identifiers = [op["bulkId"] for op in operations]
+    if len(set(identifiers)) != len(identifiers):
+        raise ValueError(ERROR)
     return tuple(operations)
 
 
@@ -89,8 +91,12 @@ def resolve_dependencies(ops):
     edges = {}
     for op in ops:
         for dependency in op["dependsOn"]:
-            # dependency shape only, membership is left to the planner
-            continue
+            if dependency not in known:
+                result["reason"] = "unknown_dependency"
+                return result
+            if dependency == op["bulkId"]:
+                result["reason"] = "self_dependency"
+                return result
         edges[op["bulkId"]] = tuple(op["dependsOn"])
     result.update(state="ok", edges=edges)
     return result
@@ -112,7 +118,7 @@ def plan_order(ops):
             degree[op["bulkId"]] += 1
             children[dependency].append(op["bulkId"])
     ready = sorted((bulk for bulk, count in degree.items() if count == 0),
-                   key=lambda bulk: -index[bulk])
+                   key=lambda bulk: index[bulk])
     order = []
     while ready:
         current = ready.pop(0)
@@ -121,8 +127,9 @@ def plan_order(ops):
             degree[child] -= 1
             if degree[child] == 0:
                 ready.append(child)
-                ready.sort(key=lambda bulk: -index[bulk])
-    # note: a short order is returned as if nothing were wrong
+        ready.sort(key=lambda bulk: index[bulk])
+    if len(order) != len(ops):
+        raise ValueError(ERROR)
     by_id = {op["bulkId"]: op for op in ops}
     return [by_id[bulk] for bulk in order]
 
@@ -130,7 +137,7 @@ def plan_order(ops):
 def apply_delete(op, directory):
     """Delete one target from the directory."""
     result = {"bulkId": op["bulkId"], "path": op["path"], "status": 204}
-    if not isinstance(directory, dict):
+    if not isinstance(directory, dict) or op["path"] not in directory:
         result["status"] = 404
         return result
     del directory[op["path"]]
@@ -142,8 +149,6 @@ def execute_bulk(plan, directory):
     results = []
     for op in plan:
         results.append(apply_delete(op, directory))
-        if results[-1]["status"] == 404:
-            break
     return results
 
 
@@ -163,10 +168,11 @@ def bulk_response(results):
 
 def _reject(result, stage, reason):
     result["state"] = "rejected"
-    result["stage"] = STAGES[max(0, STAGES.index(stage) - 1)]
+    result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["applied"] = ()
+    result["skipped"] = ()
     return result
 
 
@@ -192,7 +198,6 @@ def run_bulk(text, directory):
     try:
         ordered = plan_order(operations)
     except (TypeError, ValueError):
-        execute_bulk(operations, directory)
         return _reject(result, "order", "unresolvable_order")
     results = execute_bulk(ordered, directory)
     summary = bulk_response(results)
